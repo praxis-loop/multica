@@ -1,0 +1,12 @@
+[
+  ["500_lark_project_topic_sync_compat", "500_task_message_call_id"],
+  ["501_channel_project_binding_bind_token_index", "501_runtime_profile_runtime_type"],
+  ["502_channel_project_binding_project_index", "502_channel_reply_delivery"],
+  ["503_channel_project_binding_workspace_project_index", "503_channel_reply_delivery_turn_index"],
+  ["504_channel_project_binding_bot_group_index", "504_channel_reply_delivery_installation_index"],
+  ["505_channel_issue_topic_issue_index", "505_channel_reply_delivery_binding_index"],
+  ["506_channel_issue_topic_workspace_issue_index", "506_channel_reply_delivery_attempt_depth"],
+  ["509_channel_notification_outbox_pending_index", "509_issue_wakeup"],
+  ["510_channel_notification_outbox_issue_order_index", "510_wakeup_id"],
+  ["511_channel_notification_outbox_issue_event_order_index", "511_wakeup_issue"]
+]

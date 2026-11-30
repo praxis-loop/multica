@@ -1,9 +1,10 @@
 package migrations
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,21 @@ import (
 
 func TestMigrationNumericPrefixesAreUnique(t *testing.T) {
 	files := migrationFilesForLint(t, "*.up.sql")
+
+	// These fork migrations are already recorded under their full names on
+	// deployed databases. Only the exact historical pairs may share a prefix.
+	contents, err := os.ReadFile(filepath.Join(realMigrationsDir(t), "legacy-prefix-pairs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pairs [][2]string
+	if err := json.Unmarshal(contents, &pairs); err != nil {
+		t.Fatal(err)
+	}
+	legacyPairs := make(map[[2]string]bool, len(pairs))
+	for _, pair := range pairs {
+		legacyPairs[pair] = true
+	}
 
 	// Migrations through 128 contain historical duplicate numeric prefixes.
 	// From 129 onward, keep the numeric sequence unique so release tooling and
@@ -32,7 +48,9 @@ func TestMigrationNumericPrefixesAreUnique(t *testing.T) {
 			continue
 		}
 		if previous, exists := stemByNumber[number]; exists {
-			t.Errorf("migrations %s and %s share numeric prefix %s", previous, stem, prefix)
+			if !legacyPairs[[2]string{previous, stem}] {
+				t.Errorf("migrations %s and %s share numeric prefix %s", previous, stem, prefix)
+			}
 			continue
 		}
 		stemByNumber[number] = stem
@@ -79,11 +97,13 @@ func migrationFilesForLint(t *testing.T, pattern string) []string {
 func realMigrationsDir(t *testing.T) string {
 	t.Helper()
 
-	_, self, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("resolve migration lint test path")
+	// Relative to the package directory go test runs in; runtime.Caller
+	// would return a module path under -trimpath.
+	dir, err := filepath.Abs(filepath.Join("..", "..", "migrations"))
+	if err != nil {
+		t.Fatalf("resolve migrations dir: %v", err)
 	}
-	return filepath.Clean(filepath.Join(filepath.Dir(self), "..", "..", "migrations"))
+	return dir
 }
 
 func splitMigrationFilename(name string) (stem, direction string, ok bool) {

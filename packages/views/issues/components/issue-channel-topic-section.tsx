@@ -1,7 +1,6 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, MessageCircle, RotateCcw, Unlink } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@multica/core/api";
 import { useWorkspaceId } from "@multica/core/hooks";
@@ -10,6 +9,7 @@ import {
   issueKeys,
 } from "@multica/core/issues/queries";
 import { Button } from "@multica/ui/components/ui/button";
+import { Loader2, MessageCircle, RotateCcw, Unlink } from "@multica/ui/icons";
 import { useT } from "../../i18n";
 
 function mutationError(error: unknown, fallback: string): string {
@@ -97,6 +97,7 @@ export function IssueChannelTopicSection({
             variant="outline"
             onClick={() => unbind.mutate()}
             disabled={unbind.isPending}
+            aria-busy={unbind.isPending}
           >
             {unbind.isPending ? <Loader2 className="animate-spin" /> : <Unlink />}
             {t(($) => $.feishu_topic.unbind)}
@@ -108,6 +109,7 @@ export function IssueChannelTopicSection({
             variant="outline"
             onClick={() => enable.mutate()}
             disabled={enable.isPending}
+            aria-busy={enable.isPending}
           >
             {enable.isPending ? <Loader2 className="animate-spin" /> : <RotateCcw />}
             {t(($) => $.feishu_topic.enable)}

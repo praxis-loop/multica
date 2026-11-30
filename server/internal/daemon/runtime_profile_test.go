@@ -35,10 +35,11 @@ func (e *osExecNotFound) Error() string { return "exec: " + e.cmd + ": not found
 // TestClient_GetRuntimeProfiles_RequestShape asserts the daemon GETs the
 // documented path and parses the server's runtime_profiles payload.
 func TestClient_GetRuntimeProfiles_RequestShape(t *testing.T) {
-	var gotMethod, gotPath string
+	var gotMethod, gotPath, gotDaemon string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
+		gotDaemon = r.URL.Query().Get("daemon_id")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"workspace_id":"ws-1",
@@ -62,9 +63,12 @@ func TestClient_GetRuntimeProfiles_RequestShape(t *testing.T) {
 
 	c := NewClient(srv.URL)
 	c.SetToken("tok")
-	resp, err := c.GetRuntimeProfiles(context.Background(), "ws-1")
+	resp, err := c.GetRuntimeProfiles(context.Background(), "ws-1", "daemon-1")
 	if err != nil {
 		t.Fatalf("GetRuntimeProfiles: %v", err)
+	}
+	if gotDaemon != "daemon-1" {
+		t.Fatalf("daemon_id = %q", gotDaemon)
 	}
 	if gotMethod != http.MethodGet {
 		t.Errorf("method = %q, want GET", gotMethod)
@@ -381,8 +385,8 @@ func TestRegisterRuntimes_SkipsUnsupportedProfileFamily(t *testing.T) {
 		t.Errorf("failure command_name = %v, want gemini", failure["command_name"])
 	}
 	reason, _ := failure["reason"].(string)
-	if !strings.Contains(reason, "unsupported protocol_family: gemini") {
-		t.Errorf("failure reason = %q, want unsupported protocol_family: gemini", reason)
+	if !strings.Contains(reason, "unsupported runtime_type: gemini") {
+		t.Errorf("failure reason = %q, want unsupported runtime_type: gemini", reason)
 	}
 }
 
@@ -517,5 +521,28 @@ func TestCustomCommandPathForRuntime(t *testing.T) {
 	d.runtimeIndex["rt-unresolved"] = Runtime{ID: "rt-unresolved", Provider: "codex", ProfileID: "prof-missing"}
 	if spec, ok := d.customProfileLaunchForRuntime("rt-unresolved"); ok || spec.path != "" {
 		t.Errorf("unresolved profile: got (%+v, %v), want empty false", spec, ok)
+	}
+}
+
+func TestRegisterRuntimes_ProfileCompatibilityTarget(t *testing.T) {
+	t.Cleanup(stubAgentVersion(t))
+	stubLookPath(t, map[string]string{"wrapper": "/opt/bin/wrapper"})
+	for _, target := range []string{"", "pi", "omp"} {
+		t.Run("target="+target, func(t *testing.T) {
+			fx := newProfileRegisterFixture(t, []RuntimeProfile{{ID: "prof-1", ProtocolFamily: "pi", RuntimeType: target, CommandName: "wrapper", FixedArgs: []string{"launch"}, Enabled: true}}, http.StatusOK)
+			fx.daemon.cfg.Agents = map[string]AgentEntry{}
+			resp, _, _, err := fx.daemon.registerRuntimesForWorkspaceLocked(context.Background(), "ws-1")
+			want := target
+			if want == "" {
+				want = "pi"
+			}
+			if err != nil || len(resp.Runtimes) != 1 || resp.Runtimes[0].Provider != want || resp.Runtimes[0].ProfileID != "prof-1" {
+				t.Fatalf("lost compatibility target or provenance: %+v, %v", resp, err)
+			}
+			spec := fx.daemon.profileLaunchSpecs["prof-1"]
+			if spec.path != "/opt/bin/wrapper" || strings.Join(spec.fixedArgs, " ") != "launch" {
+				t.Fatalf("lost custom command: %+v", spec)
+			}
+		})
 	}
 }
