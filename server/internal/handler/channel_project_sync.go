@@ -117,12 +117,12 @@ type beginProjectFeishuBindingRequest struct {
 }
 
 func (h *Handler) BeginProjectFeishuBinding(w http.ResponseWriter, r *http.Request) {
-	if h.LarkProjectSync == nil {
-		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
-		return
-	}
 	project, workspaceID, userID, ok := h.projectSyncRequestContext(w, r)
 	if !ok {
+		return
+	}
+	if h.LarkProjectSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
 		return
 	}
 	var req beginProjectFeishuBindingRequest
@@ -158,12 +158,12 @@ func (h *Handler) BeginProjectFeishuBinding(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) GetProjectFeishuBinding(w http.ResponseWriter, r *http.Request) {
-	if h.LarkProjectSync == nil {
-		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
-		return
-	}
 	project, workspaceID, _, ok := h.projectSyncRequestContext(w, r)
 	if !ok {
+		return
+	}
+	if h.LarkProjectSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
 		return
 	}
 	summary, err := h.LarkProjectSync.ProjectSummary(r.Context(), workspaceID, project.ID)
@@ -179,12 +179,12 @@ func (h *Handler) GetProjectFeishuBinding(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) DeleteProjectFeishuBinding(w http.ResponseWriter, r *http.Request) {
-	if h.LarkProjectSync == nil {
-		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
-		return
-	}
 	project, workspaceID, userID, ok := h.projectSyncRequestContext(w, r)
 	if !ok {
+		return
+	}
+	if h.LarkProjectSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
 		return
 	}
 	summary, err := h.LarkProjectSync.ProjectSummary(r.Context(), workspaceID, project.ID)
@@ -198,16 +198,19 @@ func (h *Handler) DeleteProjectFeishuBinding(w http.ResponseWriter, r *http.Requ
 }
 
 func (h *Handler) ConfirmProjectFeishuBinding(w http.ResponseWriter, r *http.Request) {
+	if _, _, _, ok := h.projectSyncRequestContext(w, r); !ok {
+		return
+	}
 	writeError(w, http.StatusBadRequest, "confirm the binding from the target Feishu group with /project bind <confirmation_code>")
 }
 
 func (h *Handler) RetryProjectFeishuTopics(w http.ResponseWriter, r *http.Request) {
-	if h.LarkProjectSync == nil {
-		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
-		return
-	}
 	project, workspaceID, userID, ok := h.projectSyncRequestContext(w, r)
 	if !ok {
+		return
+	}
+	if h.LarkProjectSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
 		return
 	}
 	retried, err := h.LarkProjectSync.RetryProjectTopics(r.Context(), workspaceID, project.ID, userID)
@@ -233,7 +236,11 @@ func (h *Handler) ListInstallationProjectBindings(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	items, err := h.LarkProjectSync.ListInstallationProjects(r.Context(), workspaceID, installationID)
+	hidden, ok := h.requestHiddenProjects(w, r, uuidToString(workspaceID))
+	if !ok {
+		return
+	}
+	items, err := h.LarkProjectSync.ListInstallationProjects(r.Context(), workspaceID, installationID, hidden)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list project bindings")
 		return
@@ -250,12 +257,12 @@ func (h *Handler) ListInstallationProjectBindings(w http.ResponseWriter, r *http
 }
 
 func (h *Handler) GetIssueChannelTopicBinding(w http.ResponseWriter, r *http.Request) {
-	if h.LarkProjectSync == nil {
-		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
-		return
-	}
 	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
 	if !ok {
+		return
+	}
+	if h.LarkProjectSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
 		return
 	}
 	binding, err := h.LarkProjectSync.IssueTopic(r.Context(), issue.WorkspaceID, issue.ID)
@@ -271,12 +278,12 @@ func (h *Handler) GetIssueChannelTopicBinding(w http.ResponseWriter, r *http.Req
 }
 
 func (h *Handler) DeleteIssueChannelTopicBinding(w http.ResponseWriter, r *http.Request) {
-	if h.LarkProjectSync == nil {
-		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
-		return
-	}
 	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
 	if !ok {
+		return
+	}
+	if h.LarkProjectSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
 		return
 	}
 	userID, ok := requireUserID(w, r)
@@ -295,12 +302,12 @@ func (h *Handler) DeleteIssueChannelTopicBinding(w http.ResponseWriter, r *http.
 }
 
 func (h *Handler) EnableIssueChannelTopicBinding(w http.ResponseWriter, r *http.Request) {
-	if h.LarkProjectSync == nil {
-		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
-		return
-	}
 	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
 	if !ok {
+		return
+	}
+	if h.LarkProjectSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "lark project sync not configured")
 		return
 	}
 	userID, ok := requireUserID(w, r)
@@ -333,6 +340,9 @@ func (h *Handler) projectSyncRequestContext(w http.ResponseWriter, r *http.Reque
 	})
 	if err != nil {
 		writeError(w, http.StatusNotFound, "project not found")
+		return db.Project{}, pgtype.UUID{}, pgtype.UUID{}, false
+	}
+	if !h.requireProjectVisible(w, r, uuidToString(workspaceID), project.ID, http.StatusNotFound, "project not found") {
 		return db.Project{}, pgtype.UUID{}, pgtype.UUID{}, false
 	}
 	userID, ok := requireUserID(w, r)

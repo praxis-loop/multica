@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/integrations/channel/engine"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -146,13 +148,13 @@ func (s *ProjectSyncService) handleIssueCommand(ctx context.Context, p engine.Pr
 func (s *ProjectSyncService) commandProjectBind(ctx context.Context, p engine.ProjectCommandContext) (engine.ProjectCommandResult, error) {
 	if p.Message.Source.ChatType == channel.ChatTypeP2P {
 		if len(p.Command.Arguments) == 0 {
-			text, err := s.availableProjectsText(ctx, p.Installation.WorkspaceID)
+			text, err := s.availableProjectsText(ctx, p.Installation.WorkspaceID, p.UserID)
 			if err != nil {
 				return engine.ProjectCommandResult{}, err
 			}
 			return commandReply(text + "\n\nRun /project bind <project UUID or exact title>."), nil
 		}
-		project, reply, err := s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, strings.Join(p.Command.Arguments, " "))
+		project, reply, err := s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, p.UserID, strings.Join(p.Command.Arguments, " "))
 		if err != nil || reply != "" {
 			return commandReply(reply), err
 		}
@@ -171,7 +173,7 @@ func (s *ProjectSyncService) commandProjectBind(ctx context.Context, p engine.Pr
 	}
 
 	if len(p.Command.Arguments) == 0 {
-		text, err := s.availableProjectsText(ctx, p.Installation.WorkspaceID)
+		text, err := s.availableProjectsText(ctx, p.Installation.WorkspaceID, p.UserID)
 		if err != nil {
 			return engine.ProjectCommandResult{}, err
 		}
@@ -188,7 +190,7 @@ func (s *ProjectSyncService) commandProjectBind(ctx context.Context, p engine.Pr
 		return commandReply(fmt.Sprintf("Bound Project to this group.\nProject binding: %s", util.UUIDToString(binding.ID))), nil
 	}
 
-	project, reply, err := s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, argument)
+	project, reply, err := s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, p.UserID, argument)
 	if err != nil || reply != "" {
 		return commandReply(reply), err
 	}
@@ -216,6 +218,13 @@ func (s *ProjectSyncService) commandProjectStatus(ctx context.Context, p engine.
 	if err != nil {
 		return engine.ProjectCommandResult{}, err
 	}
+	visible, err := s.projectVisible(ctx, binding.WorkspaceID, binding.ProjectID, p.UserID)
+	if err != nil {
+		return engine.ProjectCommandResult{}, err
+	}
+	if !visible {
+		return commandReply("This Bot and group are not bound to a Multica Project."), nil
+	}
 	project, err := s.queries.GetProjectInWorkspace(ctx, db.GetProjectInWorkspaceParams{
 		ID: binding.ProjectID, WorkspaceID: binding.WorkspaceID,
 	})
@@ -229,7 +238,11 @@ func (s *ProjectSyncService) commandProjectStatus(ctx context.Context, p engine.
 }
 
 func (s *ProjectSyncService) commandProjectList(ctx context.Context, p engine.ProjectCommandContext) (engine.ProjectCommandResult, error) {
-	items, err := s.store.listProjectBindingsByInstallation(ctx, s.store.pool, p.Installation.WorkspaceID, p.Installation.ID)
+	hidden, err := projectaccess.ForPrincipals(ctx, s.queries, p.Installation.WorkspaceID, p.UserID)
+	if err != nil {
+		return engine.ProjectCommandResult{}, err
+	}
+	items, err := s.ListInstallationProjects(ctx, p.Installation.WorkspaceID, p.Installation.ID, hidden)
 	if err != nil {
 		return engine.ProjectCommandResult{}, err
 	}
@@ -261,7 +274,7 @@ func (s *ProjectSyncService) commandProjectUnbind(ctx context.Context, p engine.
 		if len(p.Command.Arguments) == 0 {
 			return commandReply("Run /project unbind <project UUID or exact title>."), nil
 		}
-		project, reply, resolveErr := s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, strings.Join(p.Command.Arguments, " "))
+		project, reply, resolveErr := s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, p.UserID, strings.Join(p.Command.Arguments, " "))
 		if resolveErr != nil || reply != "" {
 			return commandReply(reply), resolveErr
 		}
@@ -272,6 +285,13 @@ func (s *ProjectSyncService) commandProjectUnbind(ctx context.Context, p engine.
 	}
 	if err != nil {
 		return engine.ProjectCommandResult{}, err
+	}
+	visible, err := s.projectVisible(ctx, binding.WorkspaceID, binding.ProjectID, p.UserID)
+	if err != nil {
+		return engine.ProjectCommandResult{}, err
+	}
+	if !visible {
+		return commandReply("No active Project binding was found."), nil
 	}
 	if err := s.UnbindProject(ctx, binding.WorkspaceID, binding.ID, p.UserID); err != nil {
 		return commandReply(projectSyncErrorText(err)), nil
@@ -293,6 +313,13 @@ func (s *ProjectSyncService) commandIssueCreate(ctx context.Context, p engine.Pr
 		if err != nil {
 			return engine.ProjectCommandResult{}, err
 		}
+		visible, accessErr := s.projectVisible(ctx, binding.WorkspaceID, binding.ProjectID, p.UserID)
+		if accessErr != nil {
+			return engine.ProjectCommandResult{}, accessErr
+		}
+		if !visible {
+			return commandReply("Bind this Bot and group to a Project first with /project bind."), nil
+		}
 		project, err = s.queries.GetProjectInWorkspace(ctx, db.GetProjectInWorkspaceParams{
 			ID: binding.ProjectID, WorkspaceID: binding.WorkspaceID,
 		})
@@ -303,13 +330,13 @@ func (s *ProjectSyncService) commandIssueCreate(ctx context.Context, p engine.Pr
 	} else {
 		projectToken, issueTitle, ok := splitPrivateCreateArguments(p.Command.RawArguments)
 		if !ok {
-			text, listErr := s.availableProjectsText(ctx, p.Installation.WorkspaceID)
+			text, listErr := s.availableProjectsText(ctx, p.Installation.WorkspaceID, p.UserID)
 			if listErr != nil {
 				return engine.ProjectCommandResult{}, listErr
 			}
 			return commandReply(text + "\n\nPrivate-chat syntax:\n/issue create <project UUID> -- <title>"), nil
 		}
-		project, _, err = s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, projectToken)
+		project, _, err = s.resolveProjectForCommand(ctx, p.Installation.WorkspaceID, p.UserID, projectToken)
 		if err != nil {
 			return engine.ProjectCommandResult{}, err
 		}
@@ -389,7 +416,7 @@ func (s *ProjectSyncService) commandIssueBind(ctx context.Context, p engine.Proj
 	if len(p.Command.Arguments) == 0 {
 		return commandReply("Usage: /issue bind MUL-123"), nil
 	}
-	issue, reply, err := s.resolveIssueForCommand(ctx, p.Installation.WorkspaceID, p.Command.Arguments[0])
+	issue, reply, err := s.resolveIssueForCommand(ctx, p.Installation.WorkspaceID, p.UserID, p.Command.Arguments[0])
 	if err != nil || reply != "" {
 		return commandReply(reply), err
 	}
@@ -426,6 +453,13 @@ func (s *ProjectSyncService) commandIssueUnbind(ctx context.Context, p engine.Pr
 	}
 	if err != nil {
 		return engine.ProjectCommandResult{}, err
+	}
+	issue, err := s.queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
+		ID: topic.IssueID, WorkspaceID: topic.WorkspaceID,
+	})
+	_, reply, err := s.issueForCommand(ctx, p.UserID, issue, err, "This topic is not bound to an Issue.")
+	if err != nil || reply != "" {
+		return commandReply(reply), err
 	}
 	_, err = s.store.manualUnbindIssueTopic(ctx, s.store.pool, p.Installation.WorkspaceID, topic.ID, p.UserID)
 	if isNoRows(err) {
@@ -566,6 +600,13 @@ func (s *ProjectSyncService) confirmCodeInGroup(ctx context.Context, p engine.Pr
 	}
 	if !s.canManageWorkspace(ctx, pending.WorkspaceID, p.UserID) {
 		return ChannelProjectBinding{}, true, ErrProjectSyncForbidden
+	}
+	visible, err := s.projectVisible(ctx, pending.WorkspaceID, pending.ProjectID, p.UserID)
+	if err != nil {
+		return ChannelProjectBinding{}, true, err
+	}
+	if !visible {
+		return ChannelProjectBinding{}, true, ErrProjectSyncNotFound
 	}
 	inst, ok := p.Installation.Platform.(Installation)
 	if !ok {
@@ -828,8 +869,14 @@ func (s *ProjectSyncService) IssueCreateTopicHookForAgentTask(
 	}, nil
 }
 
-func (s *ProjectSyncService) ListInstallationProjects(ctx context.Context, workspaceID, installationID pgtype.UUID) ([]ChannelProjectBindingListItem, error) {
-	return s.store.listProjectBindingsByInstallation(ctx, s.store.pool, workspaceID, installationID)
+func (s *ProjectSyncService) ListInstallationProjects(ctx context.Context, workspaceID, installationID pgtype.UUID, hidden projectaccess.Hidden) ([]ChannelProjectBindingListItem, error) {
+	items, err := s.store.listProjectBindingsByInstallation(ctx, s.store.pool, workspaceID, installationID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(items, func(item ChannelProjectBindingListItem) bool {
+		return !hidden.CanSeeProject(item.Binding.ProjectID)
+	}), nil
 }
 
 // RevokeInstallationBindings stops every Project route owned by a shared Bot
@@ -1018,7 +1065,7 @@ func (s *ProjectSyncService) issueAndTrailingArgument(ctx context.Context, p eng
 	args := p.Command.Arguments
 	rootID := topicRootMessageID(p.Message)
 	if len(args) >= 2 {
-		issue, reply, err := s.resolveIssueForCommand(ctx, p.Installation.WorkspaceID, args[0])
+		issue, reply, err := s.resolveIssueForCommand(ctx, p.Installation.WorkspaceID, p.UserID, args[0])
 		return issue, args[1], reply, err
 	}
 	if len(args) == 1 && rootID != "" {
@@ -1030,7 +1077,7 @@ func (s *ProjectSyncService) issueAndTrailingArgument(ctx context.Context, p eng
 
 func (s *ProjectSyncService) issueFromOptionalArgumentOrTopic(ctx context.Context, p engine.ProjectCommandContext) (db.Issue, string, error) {
 	if len(p.Command.Arguments) > 0 {
-		return s.resolveIssueForCommand(ctx, p.Installation.WorkspaceID, p.Command.Arguments[0])
+		return s.resolveIssueForCommand(ctx, p.Installation.WorkspaceID, p.UserID, p.Command.Arguments[0])
 	}
 	return s.issueFromTopic(ctx, p)
 }
@@ -1056,16 +1103,11 @@ func (s *ProjectSyncService) issueFromTopic(ctx context.Context, p engine.Projec
 	issue, err := s.queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
 		ID: topic.IssueID, WorkspaceID: topic.WorkspaceID,
 	})
-	if err != nil {
-		return db.Issue{}, "", err
-	}
-	return issue, "", nil
+	return s.issueForCommand(ctx, p.UserID, issue, err, "This topic is not bound to an Issue.")
 }
 
-func (s *ProjectSyncService) resolveProjectForCommand(ctx context.Context, workspaceID pgtype.UUID, identifier string) (db.Project, string, error) {
-	projects, err := s.queries.ListProjects(ctx, db.ListProjectsParams{
-		WorkspaceID: workspaceID,
-	})
+func (s *ProjectSyncService) resolveProjectForCommand(ctx context.Context, workspaceID, userID pgtype.UUID, identifier string) (db.Project, string, error) {
+	projects, err := s.listVisibleProjects(ctx, workspaceID, userID)
 	if err != nil {
 		return db.Project{}, "", err
 	}
@@ -1086,16 +1128,13 @@ func (s *ProjectSyncService) resolveProjectForCommand(ctx context.Context, works
 	}
 }
 
-func (s *ProjectSyncService) resolveIssueForCommand(ctx context.Context, workspaceID pgtype.UUID, identifier string) (db.Issue, string, error) {
+func (s *ProjectSyncService) resolveIssueForCommand(ctx context.Context, workspaceID, userID pgtype.UUID, identifier string) (db.Issue, string, error) {
 	identifier = strings.TrimSpace(identifier)
 	if id, err := util.ParseUUID(identifier); err == nil {
 		issue, err := s.queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
 			ID: id, WorkspaceID: workspaceID,
 		})
-		if isNoRows(err) {
-			return db.Issue{}, "Issue not found.", nil
-		}
-		return issue, "", err
+		return s.issueForCommand(ctx, userID, issue, err, "Issue not found.")
 	}
 	dash := strings.LastIndex(identifier, "-")
 	if dash <= 0 || dash == len(identifier)-1 {
@@ -1115,16 +1154,47 @@ func (s *ProjectSyncService) resolveIssueForCommand(ctx context.Context, workspa
 	issue, err := s.queries.GetIssueByNumber(ctx, db.GetIssueByNumberParams{
 		WorkspaceID: workspaceID, Number: int32(n),
 	})
-	if isNoRows(err) {
-		return db.Issue{}, "Issue not found.", nil
-	}
-	return issue, "", err
+	return s.issueForCommand(ctx, userID, issue, err, "Issue not found.")
 }
 
-func (s *ProjectSyncService) availableProjectsText(ctx context.Context, workspaceID pgtype.UUID) (string, error) {
-	projects, err := s.queries.ListProjects(ctx, db.ListProjectsParams{
-		WorkspaceID: workspaceID,
-	})
+func (s *ProjectSyncService) issueForCommand(ctx context.Context, userID pgtype.UUID, issue db.Issue, err error, notFound string) (db.Issue, string, error) {
+	if isNoRows(err) {
+		return db.Issue{}, notFound, nil
+	}
+	if err != nil {
+		return db.Issue{}, "", err
+	}
+	visible, err := s.projectVisible(ctx, issue.WorkspaceID, issue.ProjectID, userID)
+	if err != nil {
+		return db.Issue{}, "", err
+	}
+	if !visible {
+		return db.Issue{}, notFound, nil
+	}
+	return issue, "", nil
+}
+
+func (s *ProjectSyncService) projectVisible(ctx context.Context, workspaceID, projectID, userID pgtype.UUID) (bool, error) {
+	hidden, err := projectaccess.ForPrincipals(ctx, s.queries, workspaceID, userID)
+	return err == nil && hidden.CanSeeProject(projectID), err
+}
+
+func (s *ProjectSyncService) listVisibleProjects(ctx context.Context, workspaceID, userID pgtype.UUID) ([]db.Project, error) {
+	hidden, err := projectaccess.ForPrincipals(ctx, s.queries, workspaceID, userID)
+	if err != nil {
+		return nil, err
+	}
+	projects, err := s.queries.ListProjects(ctx, db.ListProjectsParams{WorkspaceID: workspaceID})
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(projects, func(project db.Project) bool {
+		return !hidden.CanSeeProject(project.ID)
+	}), nil
+}
+
+func (s *ProjectSyncService) availableProjectsText(ctx context.Context, workspaceID, userID pgtype.UUID) (string, error) {
+	projects, err := s.listVisibleProjects(ctx, workspaceID, userID)
 	if err != nil {
 		return "", err
 	}

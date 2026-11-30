@@ -3,6 +3,7 @@ package lark
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/integrations/channel"
 	"github.com/multica-ai/multica/server/internal/integrations/channel/engine"
+	dbfx "github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -81,6 +83,7 @@ func newProjectBindingFixture(t *testing.T, namespace string, ids [5]string) *pr
 		installation: Installation{
 			ID:          installationID,
 			WorkspaceID: workspaceID,
+			AgentID:     agentID,
 			Status:      string(InstallationActive),
 		},
 	}
@@ -107,6 +110,43 @@ func (f *projectBindingFixture) confirm(code, chatID string) (ChannelProjectBind
 			ChatType:    channel.ChatTypeGroup,
 		}},
 	}, code)
+}
+
+func TestProjectSyncListRespectsPrivateProjectMembership(t *testing.T) {
+	f := newProjectBindingFixture(t, "binding-private-project", [5]string{
+		"b1040000-0000-4000-8000-000000000001",
+		"b1040000-0000-4000-8000-000000000002",
+		"b1040000-0000-4000-8000-000000000003",
+		"b1040000-0000-4000-8000-000000000004",
+		"b1040000-0000-4000-8000-000000000005",
+	})
+	fx := dbfx.New(f.pool, util.UUIDToString(f.workspaceID), util.UUIDToString(f.userID))
+	fx.Agent(t, "private binding bot", "", dbfx.Cols{"id": f.installation.AgentID})
+	_, code, err := f.begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, handled, err := f.confirm(code, "oc_private_project"); err != nil || !handled {
+		t.Fatalf("confirm binding: handled=%v, err=%v", handled, err)
+	}
+	fx.Exec(t, "UPDATE project SET visibility = 'private' WHERE id = $1", f.projectID)
+	command := engine.ProjectCommandContext{
+		Installation: engine.ResolvedInstallation{ID: f.installationID, WorkspaceID: f.workspaceID},
+		UserID:       f.userID,
+		Command:      engine.ProjectCommand{Resource: "project", Action: "list"},
+	}
+	result, err := f.service.HandleProjectCommand(f.ctx, command)
+	if err != nil || result.ReplyText != "This Bot has no Project bindings." {
+		t.Fatalf("workspace admin outside private project: %q, %v", result.ReplyText, err)
+	}
+	fx.InsertNoID(t, "project_member",
+		dbfx.Cols{"workspace_id": f.workspaceID, "project_id": f.projectID, "user_id": f.userID},
+		"project_id = $1 AND user_id = $2", f.projectID, f.userID,
+	)
+	result, err = f.service.HandleProjectCommand(f.ctx, command)
+	if err != nil || !strings.Contains(result.ReplyText, "binding-private-project") {
+		t.Fatalf("project member: %q, %v", result.ReplyText, err)
+	}
 }
 
 func TestBeginProjectBindingRenewsExpiredPendingToken(t *testing.T) {
